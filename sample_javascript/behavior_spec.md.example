@@ -1,0 +1,46 @@
+SHOPPING CART (JAVASCRIPT) EXPECTED BEHAVIOUR
+
+1. addItem(name, price, quantity=1) adds an item.
+   Name cannot be empty. Price cannot be negative.
+   Quantity must be a positive integer.
+
+2. Adding the same name again increases its quantity.
+
+3. removeItem(name) removes ALL units of that item.
+   Removing a name that is not in the cart must throw
+   an Error and must not change the cart.
+
+4. getTotalQuantity() returns the SUM of all quantities.
+   Example: 2 Books and 3 Pens give 5.
+
+5. calculateTotal(discountPercent=0) sums price * quantity,
+   then applies the discount as a PERCENTAGE.
+   Example: 10 percent on a subtotal of 100 gives 90.
+   100 percent gives 0. Empty cart gives 0.
+
+6. Discount below 0 or above 100 must throw an Error.
+
+7. The final amount is rounded to two decimal places.
+
+MANUAL TEST CASES (optional, executable - used exactly as written)
+
+Paste your own node:test code in a block like the one below. These
+tests become the MUST-PASS primary suite: only their failures can
+trigger a repair. AI-generated tests are then extra/informational
+only. Delete this section if you do not want manual tests.
+
+```javascript
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const { ShoppingCart } = require("../shopping_cart");
+
+test("10 percent discount on 100 gives 90", () => {
+  const cart = new ShoppingCart();
+  cart.addItem("Book", 100, 1);
+  assert.strictEqual(cart.calculateTotal(10), 90);
+});
+
+test("empty cart total is 0", () => {
+  assert.strictEqual(new ShoppingCart().calculateTotal(), 0);
+});
+```

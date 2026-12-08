@@ -27,6 +27,7 @@ Run with:
 """
 
 import hashlib
+import re
 import shutil
 import sys
 import tempfile
@@ -176,6 +177,12 @@ def main():
         "repair_attempts": 0,
         "fix_applied_to_target": False,
         "execution_environment": "temporary_directory",
+        "manual_tests_available": False,
+        "manual_test_cases": 0,
+        "ai_extra_test_cases": 0,
+        "ai_extra_tests_before": {"passed": 0, "failed": 0},
+        "oracle_conflicts": [],
+        "repair_trigger": "none",
         "uncertain_behaviours": [],
     }
 
@@ -232,7 +239,11 @@ def run_workflow(target_file: Path, report_data: dict):
     REPORTS_DIR.mkdir(exist_ok=True)
 
     module_name = target_file.stem
-    test_file_name = f"test_{module_name}_generated.py"
+    # Generated test file keeps the target's language extension so
+    # test_runner picks Pytest (.py) or Node's test runner (.js).
+    test_extension = (".js" if target_file.suffix.lower()
+                      in (".js", ".mjs", ".cjs") else ".py")
+    test_file_name = f"test_{module_name}_generated{test_extension}"
 
     # Keep the original content in memory. It is our safety copy: the
     # file on disk is only overwritten after a fix passes every test.
@@ -281,19 +292,63 @@ def run_workflow(target_file: Path, report_data: dict):
         print("  (It will be deleted automatically at the end of the run.)")
 
         # --------------------------------------------------------------
-        # Step 3: Generate test cases with Model 1
+        # Step 3: Test cases - user manual tests (primary) if pasted
+        # in behavior_spec.md, otherwise Model 1 generation.
         # --------------------------------------------------------------
-        print_heading("Step 3: Generating test cases (Model 1)")
         generated_dir = temp_root / "generated"
-        test_file = generated_dir / "tests" / test_file_name
+        manual_mode = bool(context.get("manual_tests_available"))
+        manual_gen_result = None
 
-        gen_result = test_generator.generate_test_cases(
-            context, source_code, test_file
+        if manual_mode:
+            print_heading("Step 3: Using USER manual test cases "
+                          "(primary, from behavior_spec.md)")
+            manual_code, manual_count = \
+                test_generator.get_validated_manual_tests(context)
+            report_data["manual_tests_available"] = True
+            report_data["manual_test_cases"] = manual_count
+            report_data["repair_trigger"] = "manual_tests"
+
+            manual_dir = temp_root / "manual"
+            test_file = (manual_dir / "tests"
+                         / f"test_{module_name}_manual{test_extension}")
+            test_file.parent.mkdir(parents=True, exist_ok=True)
+            test_file.write_text(manual_code, encoding="utf-8")
+            manual_plan_path = manual_dir / "test_plan.md"
+            manual_plan_path.write_text(
+                "# Manual Test Cases (user-provided)\n\n"
+                "These executable tests were pasted by the user in "
+                "behavior_spec.md and are used verbatim as the "
+                "must-pass primary suite. AI-generated tests in this "
+                "run are extra/informational only.\n",
+                encoding="utf-8")
+            manual_gen_result = {
+                "test_plan": "User-provided manual test cases "
+                             "(must-pass primary suite).",
+                "test_count": manual_count,
+                "uncertain_behaviours": [],
+                "plan_path": str(manual_plan_path),
+            }
+            print(f"  Manual test cases found: {manual_count} "
+                  "(validated, used exactly as written).")
+            print(f"  Manual test file (temporary): {test_file}")
+        else:
+            print_heading("Step 3: Generating test cases (Model 1)")
+            test_file = generated_dir / "tests" / test_file_name
+
+        gen_result = (
+            manual_gen_result
+            if manual_mode
+            else test_generator.generate_test_cases(
+                context, source_code, test_file)
         )
         report_data["test_cases_generated"] = gen_result["test_count"]
         report_data["uncertain_behaviours"] = gen_result["uncertain_behaviours"]
 
-        print(f"  Generated {gen_result['test_count']} test cases.")
+        if manual_mode:
+            print(f"  Primary suite: {gen_result['test_count']} manual "
+                  "test case(s).")
+        else:
+            print(f"  Generated {gen_result['test_count']} test cases.")
         print(f"  Test file (temporary): {test_file}")
         print(f"  Test plan (temporary): {gen_result['plan_path']}")
         if gen_result["uncertain_behaviours"]:
@@ -311,8 +366,9 @@ def run_workflow(target_file: Path, report_data: dict):
         # --------------------------------------------------------------
         # Step 4: Run initial tests in a temporary "before" environment
         # --------------------------------------------------------------
-        print_heading("Step 4: Running generated tests in temporary "
-                      "environment (before repair)")
+        print_heading("Step 4: Running "
+                      + ("USER manual tests" if manual_mode else "generated tests")
+                      + " in temporary environment (before repair)")
         before_env = temp_root / "before_repair"
         before_test_file = _prepare_temp_environment(
             before_env, target_file.name, original_code,
@@ -327,7 +383,9 @@ def run_workflow(target_file: Path, report_data: dict):
 
         # If everything passed, the bug may be missed by the tests.
         # Give Model 1 exactly one improved attempt.
-        if result_before["passed"]:
+        # (Skipped in manual mode: manual tests are never rewritten,
+        # and AI extras are handled separately below.)
+        if result_before["passed"] and not manual_mode:
             print("\n  All tests passed. Asking Model 1 for one improved "
                   "attempt to look for missed boundary/documented-example "
                   "cases...")
@@ -368,9 +426,75 @@ def run_workflow(target_file: Path, report_data: dict):
             "failed": result_before["failed_count"],
         }
 
+        if manual_mode:
+            # --- AI extra tests (informational only) -------------------
+            # They may reveal extra issues, but per the chosen design
+            # they NEVER trigger a repair and never override manual
+            # results.
+            print_heading("Step 3b: Generating AI extra tests "
+                          "(informational only)")
+            try:
+                extra_context = dict(context)
+                extra_context["manual_test_code"] = ""
+                extra_context["manual_tests_available"] = False
+                extra_context["specification_text"] = re.sub(
+                    r"```(?:python|javascript|js)?\s*\n.*?```",
+                    "[manual tests omitted]",
+                    extra_context.get("specification_text", ""),
+                    flags=re.DOTALL | re.IGNORECASE)
+                extra_test_file = generated_dir / "tests" / test_file_name
+                extra_result = test_generator.generate_test_cases(
+                    extra_context, source_code, extra_test_file)
+                extra_tests_text = extra_test_file.read_text(encoding="utf-8")
+                report_data["ai_extra_test_cases"] = extra_result["test_count"]
+                extra_env = temp_root / "extra_before_repair"
+                extra_test_env_file = _prepare_temp_environment(
+                    extra_env, target_file.name, original_code,
+                    test_file_name, extra_tests_text)
+                extra_run = test_runner.run_tests(extra_env, extra_test_env_file)
+                report_data["ai_extra_tests_before"] = {
+                    "passed": extra_run["passed_count"],
+                    "failed": extra_run["failed_count"],
+                }
+                print(f"  AI extra tests: {extra_result['test_count']} "
+                      f"generated, {extra_run['passed_count']} passed, "
+                      f"{extra_run['failed_count']} failed "
+                      "(informational only - cannot trigger repair).")
+            except (ValueError, RuntimeError) as error:
+                print(f"  [Warning] AI extra test generation failed: {error}")
+
+            # --- Conflict gate ------------------------------------------
+            # If a failing manual test contradicts explicit documented
+            # behaviour, the test itself is suspect: flag it and do
+            # NOT repair the code to satisfy it.
+            if not result_before["passed"]:
+                failing_names = test_runner.get_failed_test_names(
+                    result_before, context.get("language", "python"))
+                review = test_generator.review_manual_tests(
+                    context, generated_tests, failing_names)
+                if review["conflicts"]:
+                    report_data["oracle_conflicts"] = review["conflicts"]
+                    report_data["repair_trigger"] = "none"
+                    print("\n  [Conflict flagged] These failing manual "
+                          "tests contradict documented behaviour and "
+                          "will NOT trigger a repair:")
+                    for name in review["conflicts"]:
+                        print(f"    - {name}")
+                    print("  Please decide whether the test or the "
+                          "documentation is correct, then re-run.")
+                    report_data["bug_detected"] = False
+                    report_data["tests_after_repair"] = dict(
+                        report_data["tests_before_repair"])
+                    return
+
         if result_before["passed"]:
             # No failure -> do NOT invent a repair request.
-            print("\n  The generated tests did not expose a defect.")
+            if manual_mode:
+                print("\n  All USER manual tests passed. No repair "
+                      "will be attempted (AI extra results above are "
+                      "informational only).")
+            else:
+                print("\n  The generated tests did not expose a defect.")
             print("  No repair request will be sent to Model 2.")
             print(f"  Target file NOT modified: {target_file}")
             report_data["bug_detected"] = False

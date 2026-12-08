@@ -15,6 +15,7 @@ Safety notes:
 
 import hashlib
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -57,6 +58,20 @@ def _parse_counts(output: str) -> tuple:
     return passed, failed
 
 
+def _parse_node_counts(output: str) -> tuple:
+    """
+    Extract (passed, failed) from Node's built-in test runner output.
+    Depending on Node version/terminal, the summary looks like
+    '# pass 5' / '# fail 2' (TAP) or 'pass 5' / 'fail 2' lines
+    prefixed with an info symbol in the spec reporter.
+    """
+    passed_match = re.search(r"(?:#|ℹ)?\s*pass\s+(\d+)", output)
+    failed_match = re.search(r"(?:#|ℹ)?\s*fail\s+(\d+)", output)
+    passed = int(passed_match.group(1)) if passed_match else 0
+    failed = int(failed_match.group(1)) if failed_match else 0
+    return passed, failed
+
+
 def run_tests(execution_dir, test_file) -> dict:
     """
     Run a pytest test file and return a simple result dictionary.
@@ -90,18 +105,35 @@ def run_tests(execution_dir, test_file) -> dict:
             "failed_count": 0,
         }
 
-    # Run pytest with the current Python interpreter.
-    # -v gives one line per test; --tb=short keeps tracebacks readable.
-    command = [
-        sys.executable,
-        "-m",
-        "pytest",
-        str(test_path),
-        "-v",
-        "--tb=short",
-        "-p",
-        "no:cacheprovider",
-    ]
+    is_javascript = test_path.suffix.lower() in (".js", ".mjs", ".cjs")
+
+    if is_javascript:
+        # JavaScript: Node's built-in test runner (no npm packages needed).
+        node = shutil.which("node")
+        if not node:
+            return {
+                "passed": False,
+                "output": "",
+                "error": "Node.js was not found on PATH. Install Node.js "
+                         "to test JavaScript code.",
+                "return_code": -1,
+                "passed_count": 0,
+                "failed_count": 0,
+            }
+        command = [node, "--test", str(test_path)]
+    else:
+        # Run pytest with the current Python interpreter.
+        # -v gives one line per test; --tb=short keeps tracebacks readable.
+        command = [
+            sys.executable,
+            "-m",
+            "pytest",
+            str(test_path),
+            "-v",
+            "--tb=short",
+            "-p",
+            "no:cacheprovider",
+        ]
 
     try:
         completed = subprocess.run(
@@ -132,7 +164,10 @@ def run_tests(execution_dir, test_file) -> dict:
         }
 
     output = (completed.stdout or "") + "\n" + (completed.stderr or "")
-    passed_count, failed_count = _parse_counts(output)
+    if is_javascript:
+        passed_count, failed_count = _parse_node_counts(output)
+    else:
+        passed_count, failed_count = _parse_counts(output)
 
     return {
         "passed": completed.returncode == 0,
@@ -142,6 +177,33 @@ def run_tests(execution_dir, test_file) -> dict:
         "passed_count": passed_count,
         "failed_count": failed_count,
     }
+
+
+def get_failed_test_names(result: dict, language: str = "python"):
+    """Ordered unique names/titles of failing tests from a run result."""
+    output = combined_output(result)
+    names = []
+
+    def add(name):
+        cleaned = name.strip()
+        if cleaned and cleaned not in names:
+            names.append(cleaned)
+
+    if language == "javascript":
+        # Node spec reporter: 'x <title> (1.23ms)'; TAP: 'not ok 1 - <title>'
+        for name in re.findall(r"(?m)^✖\s+(.+?)\s*\([\d.]+m?s\)\s*$", output):
+            add(name)
+        for name in re.findall(r"(?m)^not ok\s+\d+\s+-\s+(.+)$", output):
+            add(name)
+        if not names:
+            for name in re.findall(r"(?m)^✖\s+(.+)$", output):
+                add(name)
+    else:
+        for name in re.findall(r"FAILED\s+\S+::(test_\w+)", output):
+            add(name)
+        for name in re.findall(r"^_{3,}\s+(test_\w+)\s+_{3,}", output, re.M):
+            add(name)
+    return names
 
 
 def combined_output(result: dict) -> str:

@@ -348,3 +348,69 @@ def test_main_leaves_target_untouched_when_validation_fails(
     assert report["fix_applied_to_target"] is False
     # Both candidates failed in temp environments, so nothing propagated.
     assert target.read_text(encoding="utf-8") == original_text
+
+
+# ---------------------------------------------------------------------------
+# Manual test cases from behavior_spec.md
+# ---------------------------------------------------------------------------
+
+ORDER_SAMPLE = PROJECT_ROOT / "sample_project" / "order_processing_system.py"
+
+MANUAL_SPEC_TEXT = """RULES
+Discount examples.
+
+```python
+import pytest
+from order_processing_system import Cart
+
+def test_manual_example():
+    assert Cart().subtotal() == 0
+```
+"""
+
+
+def test_manual_tests_extracted_from_spec(tmp_path):
+    spec_file = tmp_path / "behavior_spec.md"
+    spec_file.write_text(MANUAL_SPEC_TEXT, encoding="utf-8")
+    context = behavior_reader.understand_behavior(ORDER_SAMPLE, spec_file)
+    assert context["manual_tests_available"] is True
+    assert context["manual_test_count"] == 1
+    assert "def test_manual_example" in context["manual_test_code"]
+
+
+def test_manual_tests_validated_and_rejects_banned():
+    good_context = {
+        "manual_test_code": (
+            "import pytest\nfrom order_processing_system import Cart\n\n"
+            "def test_ok():\n    assert Cart().subtotal() == 0\n"),
+        "language": "python",
+        "module_name": "order_processing_system",
+    }
+    code, count = test_generator.get_validated_manual_tests(good_context)
+    assert count == 1
+    assert "def test_ok" in code
+
+    bad_context = dict(good_context)
+    bad_context["manual_test_code"] = (
+        "import subprocess\n\ndef test_bad():\n    assert True\n")
+    with pytest.raises(ValueError):
+        test_generator.get_validated_manual_tests(bad_context)
+
+
+def test_review_manual_tests_flags_conflict(monkeypatch):
+    monkeypatch.setattr(
+        test_generator, "call_llm",
+        lambda prompt, model: "test_manual_example | CONFLICT | contradicts Rule R1",
+    )
+    context = {
+        "classes": [], "functions": [], "docstrings": [],
+        "comments": [], "specification_available": True,
+        "specification_text": "Rule R1: subtotal of empty cart is 0.",
+        "source_code": "", "module_name": "order_processing_system",
+        "language": "python", "behaviour_mode": "specification",
+        "specification_file": None, "extra_docs": [],
+    }
+    review = test_generator.review_manual_tests(
+        context, "def test_manual_example(): pass", ["test_manual_example"])
+    assert review["conflicts"] == ["test_manual_example"]
+    assert review["verdicts"]["test_manual_example"] == "CONFLICT"

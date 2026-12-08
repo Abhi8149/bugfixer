@@ -1,0 +1,368 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BugFixer Lite — AI Test & Repair</title>
+<style>
+  :root{
+    --ink:#0f172a; --muted:#64748b; --card:#ffffff;
+    --red:#ef4444; --red-bg:rgba(239,68,68,.16);
+    --green:#22c55e; --green-bg:rgba(34,197,94,.16);
+    --accent:#0ea5e9; --accent2:#14b8a6;
+    --editor:#0b1220; --editor-text:#dbeafe;
+    --radius:18px;
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  body{margin:0;font-family:"Segoe UI",system-ui,-apple-system,Arial,sans-serif;color:var(--ink);
+       background:radial-gradient(1000px 500px at 10% -10%,#c7d2fe 0%,transparent 55%),
+                  radial-gradient(900px 500px at 95% 0%,#99f6e4 0%,transparent 50%),#eef2f7}
+  header{position:sticky;top:0;z-index:20;color:#fff;
+         background:linear-gradient(100deg,#1e1b4b 0%,#155e75 55%,#0f766e 100%);
+         box-shadow:0 10px 30px rgba(15,23,42,.25)}
+  .header-in{max-width:1440px;margin:0 auto;padding:18px 22px;display:flex;gap:16px;align-items:center;flex-wrap:wrap}
+  .logo{width:46px;height:46px;border-radius:13px;display:grid;place-items:center;font-weight:800;font-size:19px;
+        background:linear-gradient(135deg,#38bdf8,#2dd4bf);color:#082f49;box-shadow:inset 0 0 0 2px rgba(255,255,255,.35)}
+  header h1{margin:0;font-size:23px;letter-spacing:.2px}
+  header p{margin:3px 0 0;font-size:13px;opacity:.92;max-width:820px}
+  .legend{margin-left:auto;display:flex;gap:8px;flex-wrap:wrap}
+  .chip{font-size:12px;padding:6px 10px;border-radius:999px;background:rgba(255,255,255,.14);border:1px solid rgba(255,255,255,.25)}
+  .chip b{color:#fff}
+  .wrap{max-width:1440px;margin:0 auto;padding:20px 18px 40px}
+  .card{background:var(--card);border:1px solid #e2e8f0;border-radius:var(--radius);
+        box-shadow:0 12px 32px rgba(15,23,42,.08);padding:20px;margin-bottom:18px}
+  .card h2{margin:0 0 4px;font-size:18px}
+  .sub{color:var(--muted);font-size:13px;margin:0 0 12px}
+  label{font-weight:700;display:block;margin:8px 0 7px;font-size:14px}
+  .optional{font-weight:400;color:var(--muted);font-size:12px}
+  .editor-grid{display:grid;grid-template-columns:1.9fr 1fr;gap:16px}
+  @media (max-width:950px){.editor-grid{grid-template-columns:1fr}.diff-grid{grid-template-columns:1fr!important}.kpis{grid-template-columns:repeat(2,1fr)!important}}
+  textarea{width:100%;border-radius:12px;padding:13px;font-size:13px;resize:vertical;outline:none;transition:.15s}
+  textarea.code-input{background:var(--editor);color:var(--editor-text);border:1px solid #1e293b;
+                      font-family:Consolas,"Cascadia Code",monospace;line-height:1.5;tab-size:4;min-height:340px}
+  textarea.code-input:focus{border-color:var(--accent);box-shadow:0 0 0 4px rgba(14,165,233,.25)}
+  textarea.spec-input{background:#f8fafc;color:var(--ink);border:1px solid #cbd5e1;font-family:inherit;min-height:340px}
+  textarea.spec-input:focus{border-color:var(--accent2);box-shadow:0 0 0 4px rgba(20,184,166,.20)}
+  .meta-row{display:flex;justify-content:space-between;align-items:center;color:var(--muted);font-size:12px;margin-top:6px}
+  .actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:16px;align-items:center}
+  button{border:0;cursor:pointer;font-weight:700;border-radius:12px;padding:12px 20px;font-size:14px;transition:.15s}
+  button:disabled{opacity:.55;cursor:not-allowed}
+  .btn-primary{background:linear-gradient(100deg,#0284c7,#0d9488);color:#fff;box-shadow:0 8px 20px rgba(2,132,199,.35)}
+  .btn-primary:hover:not(:disabled){transform:translateY(-1px);box-shadow:0 12px 24px rgba(2,132,199,.40)}
+  .btn-ghost{background:#fff;color:#334155;border:1px solid #cbd5e1}
+  .btn-ghost:hover{background:#f1f5f9}
+  .hint{font-size:12.5px;color:var(--muted)}
+  /* progress */
+  #progressCard{display:none;border:1px solid #bae6fd;background:linear-gradient(180deg,#f0f9ff,#ffffff)}
+  .progress-top{display:flex;gap:14px;align-items:center}
+  .spinner{width:44px;height:44px;flex:0 0 44px;border-radius:50%;
+           border:5px solid #bae6fd;border-top-color:#0284c7;animation:spin 0.85s linear infinite}
+  @keyframes spin{to{transform:rotate(360deg)}}
+  .bar{height:10px;border-radius:999px;background:#e0f2fe;overflow:hidden;margin:14px 0}
+  .bar > div{height:100%;width:38%;border-radius:999px;background:linear-gradient(90deg,#0284c7,#14b8a6);animation:slide 1.25s ease-in-out infinite}
+  @keyframes slide{0%{transform:translateX(-110%)}100%{transform:translateX(290%)}}
+  .steps{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+  .step{font-size:12px;padding:7px 10px;border-radius:999px;background:#f1f5f9;color:#64748b;border:1px solid #e2e8f0}
+  .step.active{background:#0ea5e9;color:#fff;border-color:#0284c7;font-weight:700}
+  .step.done{background:#dcfce7;color:#166534;border-color:#86efac}
+  /* result */
+  .banner{padding:14px 16px;border-radius:12px;font-weight:600}
+  .banner.fixed{background:#dcfce7;border:1px solid #86efac;color:#14532d}
+  .banner.warn{background:#fef3c7;border:1px solid #fcd34d;color:#713f12}
+  .banner.error{background:#fee2e2;border:1px solid #fca5a5;color:#7f1d1d;white-space:pre-wrap}
+  .kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:16px 0}
+  .kpi{background:#f8fafc;border:1px solid #e2e8f0;border-radius:14px;padding:14px}
+  .kpi .num{font-size:24px;font-weight:800}
+  .kpi .lbl{font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.5px}
+  .callout{background:#fffbeb;border-left:5px solid #f59e0b;border-radius:10px;padding:12px 14px}
+  .callout.green{background:#f0fdf4;border-left-color:#22c55e}
+  pre.plain{white-space:pre-wrap;word-break:break-word;background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:12px;font-size:13px;margin:8px 0}
+  details{margin-top:12px;border:1px solid #e2e8f0;border-radius:12px;padding:10px 14px;background:#fbfcfe}
+  summary{cursor:pointer;font-weight:700;padding:4px 0}
+  /* diff */
+  .diff-head{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin:14px 0 8px}
+  @media (max-width:950px){.diff-head{grid-template-columns:1fr}}
+  .diff-head div{font-weight:800;padding:10px 14px;border-radius:12px;font-size:14px}
+  .head-left{background:#fee2e2;border:1px solid #fca5a5;color:#7f1d1d}
+  .head-right{background:#dcfce7;border:1px solid #86efac;color:#14532d}
+  .diff-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  .panel{background:var(--editor);border:1px solid #1e293b;border-radius:14px;overflow:auto;max-height:620px;box-shadow:inset 0 1px 0 rgba(255,255,255,.05)}
+  .code-line{display:flex;min-height:21px;line-height:21px;font-family:Consolas,"Cascadia Code",monospace;font-size:12.5px;white-space:pre;color:var(--editor-text)}
+  .ln{flex:0 0 48px;text-align:right;padding-right:9px;color:#7d8aa0;background:rgba(255,255,255,.05);user-select:none}
+  .lc{padding-left:10px;padding-right:14px}
+  .line-bad{background:var(--red-bg);box-shadow:inset 4px 0 0 var(--red)}
+  .line-good{background:var(--green-bg);box-shadow:inset 4px 0 0 var(--green)}
+  footer{color:var(--muted);font-size:12.5px;text-align:center;padding:8px}
+</style>
+</head>
+<body>
+<header>
+  <div class="header-in">
+    <div class="logo">BF</div>
+    <div>
+      <h1>BugFixer Lite</h1>
+      <p>AI test generation, bug detection &amp; code repair — Model 1 writes tests, Pytest judges, Model 2 repairs, the same tests validate.</p>
+    </div>
+    <div class="legend">
+      <span class="chip"><b style="color:#fca5a5">■</b> Buggy / changed line</span>
+      <span class="chip"><b style="color:#86efac">■</b> Fixed / new line</span>
+      <span class="chip">Temp-env validated</span>
+    </div>
+  </div>
+</header>
+
+<div class="wrap">
+
+  <div class="card">
+    <h2>1 · Paste your code</h2>
+    <p class="sub">Processing runs in the background with live progress — the page will update stage by stage. Behaviour is optional.</p>
+    <form id="processForm">
+      <div class="editor-grid">
+        <div>
+          <label for="language">Language</label>
+          <select id="language" name="language" style="width:100%;padding:10px;border-radius:12px;border:1px solid #cbd5e1;font-size:14px;margin-bottom:10px;">
+            <option value="python" {% if language_value == 'python' %}selected{% endif %}>Python (Pytest)</option>
+            <option value="javascript" {% if language_value == 'javascript' %}selected{% endif %}>JavaScript (Node test runner)</option>
+          </select>
+          <label for="code">Buggy code</label>
+          <textarea id="code" name="code" class="code-input" spellcheck="false" required>{{ code_value }}</textarea>
+          <div class="meta-row"><span>Python or JavaScript · max 300,000 characters</span><span id="charCount">0 characters</span></div>
+        </div>
+        <div>
+          <label for="behaviour">Expected behaviour <span class="optional">(optional)</span></label>
+          <textarea id="behaviour" name="behaviour" class="spec-input" placeholder="Leave empty to infer behaviour from docstrings & comments.&#10;&#10;Or write rules, e.g.:&#10;• A 10% discount on 100 must give 90&#10;&#10;OR paste your OWN executable test cases in a code block - they run exactly as written and become the must-pass tests (repair triggers only from them)">{{ behaviour_value }}</textarea>
+          <div class="meta-row"><span>Given text gets highest priority (Mode A)</span><span>Empty = Mode B</span></div>
+        </div>
+      </div>
+      <div class="actions">
+        <button type="submit" class="btn-primary" id="submitBtn">▶ &nbsp;Process Code</button>
+        <button type="button" class="btn-ghost" onclick="loadDemo()">Load Demo Buggy Code</button>
+        <button type="button" class="btn-ghost" onclick="document.getElementById('code').value=''; updateCount();">Clear Code</button>
+      </div>
+    </form>
+  </div>
+
+  <div class="card" id="progressCard">
+    <div class="progress-top">
+      <div class="spinner"></div>
+      <div>
+        <div style="font-weight:800;font-size:16px" id="stageText">Starting…</div>
+        <div class="hint">Elapsed: <span id="elapsedText">0.0</span>s · Please keep this tab open. Do not submit again.</div>
+      </div>
+    </div>
+    <div class="bar"><div></div></div>
+    <div class="steps">
+      <span class="step" data-step="0">1 · Understand</span>
+      <span class="step" data-step="1">2 · Generate Tests</span>
+      <span class="step" data-step="2">3 · Run Tests</span>
+      <span class="step" data-step="3">4 · Repair</span>
+      <span class="step" data-step="4">5 · Validate Fix</span>
+    </div>
+  </div>
+
+  <div id="errorBox"></div>
+
+  {% if error %}
+    <div class="card"><div class="banner error">{{ error }}</div></div>
+  {% endif %}
+
+  {% if result %}
+  <div class="card" id="resultCard">
+    <h2>2 · Result</h2>
+    {% if result.status == 'fixed' %}
+      <div class="banner fixed">✓ &nbsp;{{ result.status_text }}</div>
+      {% elif result.status in ['no_bug_found', 'fix_failed', 'conflict', 'manual_pass_extra_findings'] %}
+      <div class="banner warn">⚠ &nbsp;{{ result.status_text }}</div>
+    {% endif %}
+
+    <div class="kpis">
+      <div class="kpi"><div class="num">{{ result.test_cases_generated }}</div><div class="lbl">{% if result.manual_tests_available %}Manual Tests (primary){% else %}Tests Generated{% endif %}</div></div>
+      <div class="kpi"><div class="num">{{ result.tests_before.passed }} <span style="color:#22c55e">✓</span> / {{ result.tests_before.failed }} <span style="color:#ef4444">✗</span></div><div class="lbl">Before Repair (pass/fail)</div></div>
+      <div class="kpi"><div class="num">{{ result.tests_after.passed }} <span style="color:#22c55e">✓</span> / {{ result.tests_after.failed }} <span style="color:#ef4444">✗</span></div><div class="lbl">After Repair (pass/fail)</div></div>
+      <div class="kpi"><div class="num">{{ result.repair_attempts }}</div><div class="lbl">Repair Attempts</div></div>
+      {% if result.manual_tests_available %}<div class="kpi"><div class="num">{{ result.ai_extra_tests_before.passed }} ✓ / {{ result.ai_extra_tests_before.failed }} ✗</div><div class="lbl">AI Extra Tests (info only)</div></div>{% endif %}
+      {% if result.oracle_conflicts %}<div class="kpi"><div class="num">{{ result.oracle_conflicts|length }}</div><div class="lbl">Oracle Conflicts Flagged</div></div>{% endif %}
+    </div>
+
+    {% if result.root_cause %}
+      <h3>Root Cause — Model 2</h3>
+      <div class="callout"><pre class="plain" style="border:0;background:transparent;margin:0;padding:0">{{ result.root_cause }}</pre></div>
+      <h3>What Was Changed</h3>
+      <div class="callout green"><pre class="plain" style="border:0;background:transparent;margin:0;padding:0">{{ result.repair_explanation }}</pre></div>
+    {% endif %}
+
+    {% if result.uncertain_behaviours %}
+      <details>
+        <summary>Uncertain behaviours reported by Model 1 ({{ result.uncertain_behaviours|length }})</summary>
+        <ul>{% for item in result.uncertain_behaviours %}<li>{{ item }}</li>{% endfor %}</ul>
+      </details>
+    {% endif %}
+
+    <div class="diff-head">
+      <div class="head-left">● &nbsp;Original Code — buggy lines in RED</div>
+      <div class="head-right">● &nbsp;Fixed Code — changed lines in GREEN</div>
+    </div>
+    <div class="diff-grid">
+      <div class="panel" id="panelLeft">
+        {% for row in result.rows %}<div class="code-line {{ row.left_class }}"><span class="ln">{{ row.left_no }}</span><span class="lc">{{ row.left_text }}</span></div>
+        {% endfor %}
+      </div>
+      <div class="panel" id="panelRight">
+        {% for row in result.rows %}<div class="code-line {{ row.right_class }}"><span class="ln">{{ row.right_no }}</span><span class="lc">{{ row.right_text }}</span></div>
+        {% endfor %}
+      </div>
+    </div>
+
+    <div class="actions">
+      <button type="button" class="btn-primary" onclick="copyFixed()">Copy Fixed Code</button>
+      <a href="#top" onclick="window.scrollTo({top:0,behavior:'smooth'}); return false;"><button type="button" class="btn-ghost">Process Another Code</button></a>
+    </div>
+    <textarea id="fixedRaw" style="display:none;">{{ result.fixed_code }}</textarea>
+
+    <details>
+      <summary>{% if result.manual_tests_available %}View User Manual Test Cases (primary suite){% else %}View Generated Test Cases — Model 1 ({{ result.test_cases_generated }} tests){% endif %}</summary>
+      <pre class="plain">{{ result.generated_tests }}</pre>
+    </details>
+    <details>
+      <summary>View Test Plan &amp; Reasoning</summary>
+      <pre class="plain">{{ result.test_plan }}</pre>
+    </details>
+  </div>
+  {% endif %}
+
+  <footer>BugFixer Lite · Pasted code executes only in an auto-deleted temporary folder · Basic safeguards, not a sandbox — paste only code you trust.</footer>
+
+<script>
+  const DEMO = {{ demo_code | tojson }};
+  const DEMO_JS = {{ demo_code_js | tojson }};
+  const ACTIVE_JOB = {{ active_job_id | tojson }};
+  const form = document.getElementById('processForm');
+  const submitBtn = document.getElementById('submitBtn');
+  const progressCard = document.getElementById('progressCard');
+  const stageText = document.getElementById('stageText');
+  const elapsedText = document.getElementById('elapsedText');
+  const errorBox = document.getElementById('errorBox');
+  let pollTimer = null, clockTimer = null, startedAt = null;
+
+  function updateCount(){
+    const code = document.getElementById('code');
+    document.getElementById('charCount').textContent = code.value.length.toLocaleString() + ' characters';
+  }
+  document.getElementById('code').addEventListener('input', updateCount);
+  updateCount();
+
+  function loadDemo(){
+    const lang = document.getElementById('language').value;
+    document.getElementById('code').value = (lang === 'javascript') ? DEMO_JS : DEMO;
+    document.getElementById('behaviour').value = '';
+    updateCount();
+  }
+  function copyFixed(){
+    const el = document.getElementById('fixedRaw');
+    navigator.clipboard.writeText(el.value).then(() => alert('Fixed code copied to clipboard.'));
+  }
+  function setStep(stage){
+    let active = 0;
+    const s = (stage || '').toLowerCase();
+    if (s.includes('generating') || s.includes('reviewing') || s.includes('harder')) active = 1;
+    else if (s.includes('running the generated')) active = 2;
+    else if (s.includes('model 2') || s.includes('diagnosing')) active = 3;
+    else if (s.includes('validating')) active = 4;
+    else if (s.includes('understanding')) active = 0;
+    document.querySelectorAll('.step').forEach(el => {
+      const n = Number(el.dataset.step);
+      el.classList.toggle('active', n === active);
+      el.classList.toggle('done', n < active);
+    });
+  }
+  function startClock(serverElapsed){
+    startedAt = Date.now() - ((serverElapsed || 0) * 1000);
+    if (clockTimer) clearInterval(clockTimer);
+    clockTimer = setInterval(() => {
+      elapsedText.textContent = ((Date.now() - startedAt) / 1000).toFixed(1);
+    }, 200);
+  }
+  function showError(message){
+    if (pollTimer) clearInterval(pollTimer);
+    if (clockTimer) clearInterval(clockTimer);
+    progressCard.style.display = 'none';
+    submitBtn.disabled = false;
+    errorBox.innerHTML = '';
+    const card = document.createElement('div'); card.className = 'card';
+    const banner = document.createElement('div'); banner.className = 'banner error';
+    banner.textContent = message;
+    card.appendChild(banner); errorBox.appendChild(card);
+    card.scrollIntoView({behavior:'smooth'});
+  }
+  function poll(jobId){
+    fetch('/job/' + jobId)
+      .then(r => r.json().then(data => ({ok: r.ok, data})))
+      .then(({ok, data}) => {
+        if (!ok) { showError(data.error || 'Lost contact with the job.'); return; }
+        stageText.textContent = data.stage || 'Working…';
+        setStep(data.stage);
+        if (data.status === 'done') {
+          clearInterval(pollTimer); clearInterval(clockTimer);
+          stageText.textContent = 'Done — loading result…';
+          window.location.href = '/result/' + jobId;
+        } else if (data.status === 'error') {
+          showError(data.error || 'Processing failed.');
+        }
+      })
+      .catch(() => { /* transient network hiccup: next poll retries */ });
+  }
+  function beginTracking(jobId, serverElapsed){
+    submitBtn.disabled = true;
+    errorBox.innerHTML = '';
+    progressCard.style.display = 'block';
+    stageText.textContent = 'Starting…';
+    setStep('Understanding');
+    startClock(serverElapsed || 0);
+    progressCard.scrollIntoView({behavior:'smooth', block:'center'});
+    poll(jobId);
+    pollTimer = setInterval(() => poll(jobId), 2500);
+  }
+
+  form.addEventListener('submit', function(event){
+    event.preventDefault();
+    const code = document.getElementById('code').value;
+    if (!code.trim()) { showError('Please paste some Python code first.'); return; }
+    submitBtn.disabled = true;
+    progressCard.style.display = 'block';
+    stageText.textContent = 'Starting…';
+    setStep('Understanding');
+    startClock(0);
+    const body = new FormData(form);
+    fetch('/process', {method: 'POST', body})
+      .then(r => r.json().then(data => ({ok: r.ok, data})))
+      .then(({ok, data}) => {
+        if (!ok || data.error) { showError(data.error || 'Could not start processing.'); return; }
+        poll(data.job_id);
+        pollTimer = setInterval(() => poll(data.job_id), 2500);
+      })
+      .catch(err => showError('Could not reach the server: ' + err.message));
+  });
+
+  // If the server re-rendered this page for a still-running job, resume tracking.
+  if (ACTIVE_JOB) { beginTracking(ACTIVE_JOB, 0); }
+
+  // Synchronized scrolling for the diff panels.
+  const leftPanel = document.getElementById('panelLeft');
+  const rightPanel = document.getElementById('panelRight');
+  if (leftPanel && rightPanel) {
+    let syncing = false;
+    function sync(source, target){
+      source.addEventListener('scroll', () => {
+        if (syncing) return; syncing = true;
+        target.scrollTop = source.scrollTop; target.scrollLeft = source.scrollLeft;
+        syncing = false;
+      });
+    }
+    sync(leftPanel, rightPanel); sync(rightPanel, leftPanel);
+    document.getElementById('resultCard').scrollIntoView({behavior:'smooth'});
+  }
+</script>
+</div>
+</body>
+</html>

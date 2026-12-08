@@ -80,3 +80,25 @@ ORDERS
     product price changed after payment.
     Example: paid 106.2 per unit; price later rises to 150;
     returning 1 unit refunds 106.2 (not 177.0).
+
+MANUAL TEST CASES (optional, executable - used exactly as written)
+
+Paste your own Pytest code in a block like the one below. These tests
+become the MUST-PASS primary suite: only their failures can trigger
+a repair. AI-generated tests are then extra/informational only.
+Delete this section if you do not want manual tests.
+
+```python
+import pytest
+from order_processing_system import Product, Cart, PricingEngine, Coupon
+
+def test_electronics_only_coupon_discount():
+    cart = Cart()
+    cart.add(Product("B1", "Book", "books", 100, 0.5))
+    cart.add(Product("E1", "Phone", "electronics", 100, 0.5))
+    coupon = Coupon("ELEC10", "percent", 10, eligible_categories=["electronics"])
+    assert PricingEngine().calculate_discount(cart, coupon) == pytest.approx(10)
+
+def test_empty_cart_total_is_zero():
+    assert PricingEngine().calculate(Cart()).total == 0
+```
