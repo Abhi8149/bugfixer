@@ -259,6 +259,9 @@ def understand_behavior(source_file, specification_file=None) -> dict:
                         "docstring": ast.get_docstring(item) or "",
                         "type_hints": _extract_type_hints(item),
                         "signature": _build_signature(item),
+                        "start_line": item.lineno,
+                        "end_line": item.end_lineno or item.lineno,
+                        "code": ast.get_source_segment(source_code, item) or "",
                     }
                     class_info["methods"].append(method_info)
                     if method_info["docstring"]:
@@ -276,6 +279,9 @@ def understand_behavior(source_file, specification_file=None) -> dict:
                 "docstring": ast.get_docstring(node) or "",
                 "type_hints": _extract_type_hints(node),
                 "signature": _build_signature(node),
+                "start_line": node.lineno,
+                "end_line": node.end_lineno or node.lineno,
+                "code": ast.get_source_segment(source_code, node) or "",
             }
             functions.append(func_info)
             if func_info["docstring"]:

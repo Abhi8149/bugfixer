@@ -56,7 +56,7 @@ def create_client() -> OpenAI:
     return client
 
 
-def call_llm(prompt: str, model_name: str) -> str:
+def call_llm(prompt: str, model_name: str, reasoning_max_tokens: int = 2048) -> str:
     """
     Send one prompt to a model via OpenRouter and return the text reply.
 
@@ -104,7 +104,7 @@ def call_llm(prompt: str, model_name: str) -> str:
                 # Verified on the hardest chunk prompt: completion
                 # dropped from ~22.5k to ~7.9k tokens. Providers that
                 # do not support reasoning controls ignore this.
-                extra_body={"reasoning": {"max_tokens": 2048}},
+                extra_body={"reasoning": {"max_tokens": reasoning_max_tokens}},
             )
         except Exception as error:
             last_error = error

@@ -14,10 +14,13 @@ Safety notes:
 """
 
 import hashlib
+import importlib.util
+import json
 import re
 import shutil
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 TIMEOUT_SECONDS = 120
@@ -72,7 +75,92 @@ def _parse_node_counts(output: str) -> tuple:
     return passed, failed
 
 
-def run_tests(execution_dir, test_file) -> dict:
+def _parse_junit_counts(junit_path: Path):
+    """(passed, failed) from a JUnit XML report, or None if unreadable."""
+    try:
+        root = ET.parse(junit_path).getroot()
+    except (OSError, ET.ParseError):
+        return None
+    suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
+    total = failures = errors = skipped = 0
+    for suite in suites:
+        total += int(suite.get("tests", 0))
+        failures += int(suite.get("failures", 0))
+        errors += int(suite.get("errors", 0))
+        skipped += int(suite.get("skipped", 0))
+    failed = failures + errors
+    passed = max(0, total - failed - skipped)
+    return passed, failed
+
+
+def _read_coverage(execution_root: Path, coverage_target: str):
+    """
+    Run `coverage json` after a coverage run and return coverage data
+    for the target module file:
+    {"percent": float, "missing_lines": [int], "target": name} or None.
+    """
+    json_path = execution_root / ".bugfixer_coverage.json"
+    try:
+        completed = subprocess.run(
+            [sys.executable, "-m", "coverage", "json", "-o", str(json_path)],
+            cwd=str(execution_root), capture_output=True, text=True,
+            timeout=60, shell=False)
+        if completed.returncode != 0 or not json_path.exists():
+            return None
+        data = json.loads(json_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+    for file_name, file_data in (data.get("files") or {}).items():
+        if Path(file_name).name != coverage_target:
+            continue
+        summary = file_data.get("summary") or {}
+        return {
+            "percent": round(float(summary.get("percent_covered", 0.0)), 2),
+            "missing_lines": file_data.get("missing_lines") or [],
+            "target": coverage_target,
+        }
+    return None
+
+
+def get_uncovered_methods(behavior_context: dict, coverage_data,
+                          existing_test_code: str = "") -> list:
+    """
+    Names ('Class.method') that still need tests:
+    - With coverage data: methods whose line range contains missed lines.
+    - Without coverage data: public methods never mentioned in tests.
+    """
+    uncovered = []
+
+    def add(name):
+        if name not in uncovered:
+            uncovered.append(name)
+
+    missing = set((coverage_data or {}).get("missing_lines") or [])
+    for cls in behavior_context.get("classes", []):
+        for method in cls.get("methods", []):
+            if method["name"].startswith("_"):
+                continue
+            full_name = f"{cls['name']}.{method['name']}"
+            if coverage_data:
+                start = method.get("start_line") or 0
+                end = method.get("end_line") or start
+                if any(start <= line <= end for line in missing):
+                    add(full_name)
+            elif method["name"] not in existing_test_code:
+                add(full_name)
+    for func in behavior_context.get("functions", []):
+        if coverage_data:
+            start = func.get("start_line") or 0
+            end = func.get("end_line") or start
+            if any(start <= line <= end for line in missing):
+                add(func["name"])
+        elif func["name"] not in existing_test_code:
+            add(func["name"])
+    return uncovered
+
+
+def run_tests(execution_dir, test_file, coverage_target=None) -> dict:
     """
     Run a pytest test file and return a simple result dictionary.
 
@@ -106,6 +194,10 @@ def run_tests(execution_dir, test_file) -> dict:
         }
 
     is_javascript = test_path.suffix.lower() in (".js", ".mjs", ".cjs")
+    junit_path = execution_root / ".bugfixer_junit.xml"
+    use_coverage = bool(
+        coverage_target and not is_javascript
+        and importlib.util.find_spec("coverage") is not None)
 
     if is_javascript:
         # JavaScript: Node's built-in test runner (no npm packages needed).
@@ -122,18 +214,23 @@ def run_tests(execution_dir, test_file) -> dict:
             }
         command = [node, "--test", str(test_path)]
     else:
-        # Run pytest with the current Python interpreter.
-        # -v gives one line per test; --tb=short keeps tracebacks readable.
-        command = [
-            sys.executable,
-            "-m",
-            "pytest",
+        # Quiet mode (-q) for speed; per-test results come from the
+        # JUnit XML report instead of scraping verbose text. Coverage,
+        # when requested, is collected in this same run.
+        pytest_args = [
+            "-m", "pytest",
             str(test_path),
-            "-v",
+            "-q",
             "--tb=short",
-            "-p",
-            "no:cacheprovider",
+            "-p", "no:cacheprovider",
+            f"--junitxml={junit_path}",
         ]
+        if use_coverage:
+            command = ([sys.executable, "-m", "coverage", "run",
+                        f"--source={execution_root}"]
+                       + pytest_args)
+        else:
+            command = [sys.executable] + pytest_args
 
     try:
         completed = subprocess.run(
@@ -164,10 +261,17 @@ def run_tests(execution_dir, test_file) -> dict:
         }
 
     output = (completed.stdout or "") + "\n" + (completed.stderr or "")
+    coverage_data = None
     if is_javascript:
         passed_count, failed_count = _parse_node_counts(output)
     else:
-        passed_count, failed_count = _parse_counts(output)
+        junit_counts = _parse_junit_counts(junit_path)
+        if junit_counts is not None:
+            passed_count, failed_count = junit_counts
+        else:
+            passed_count, failed_count = _parse_counts(output)
+        if use_coverage:
+            coverage_data = _read_coverage(execution_root, coverage_target)
 
     return {
         "passed": completed.returncode == 0,
@@ -176,6 +280,7 @@ def run_tests(execution_dir, test_file) -> dict:
         "return_code": completed.returncode,
         "passed_count": passed_count,
         "failed_count": failed_count,
+        "coverage": coverage_data,
     }
 
 

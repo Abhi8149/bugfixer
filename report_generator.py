@@ -59,6 +59,10 @@ def generate_report(report_data: dict, reports_dir) -> dict:
     lines.append(f"Test file unchanged      : {report_data.get('test_file_unchanged')}")
     lines.append(f"Execution environment    : {report_data.get('execution_environment', 'temporary_directory')}")
     lines.append(f"Fix applied to target    : {report_data.get('fix_applied_to_target', False)}")
+    lines.append(f"Line coverage (before)   : {report_data.get('line_coverage_percent')}")
+    lines.append(f"Coverage top-up rounds   : {report_data.get('coverage_rounds', 0)}")
+    uncovered_list = report_data.get("uncovered_methods") or []
+    lines.append(f"Uncovered methods        : {', '.join(uncovered_list) if uncovered_list else '(none recorded)'}")
     lines.append(f"Tests before repair      : passed={before.get('passed', 0)}, failed={before.get('failed', 0)}")
     lines.append(f"Tests after repair       : passed={after.get('passed', 0)}, failed={after.get('failed', 0)}")
     lines.append("")

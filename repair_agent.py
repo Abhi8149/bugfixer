@@ -13,11 +13,20 @@ target file only if every generated test passes there.
 """
 
 import ast
+import os
 import re
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
+
+
+def _max_parallel_workers() -> int:
+    """Parallel repair workers (env MAX_PARALLEL_CHUNKS, default 6)."""
+    try:
+        return max(1, min(12, int(os.getenv("MAX_PARALLEL_CHUNKS", "6"))))
+    except ValueError:
+        return 6
 
 from behavior_reader import (
     format_behavior_context,
@@ -370,9 +379,12 @@ def _repair_large_file(source_code, behavior_context, generated_tests,
     """
     Repair a large file one class at a time. Each Model 2 call returns
     ONLY one corrected class; the class is spliced back into the full
-    file locally. Independent class repairs run in parallel (max 3).
+    file locally. Independent class repairs run in parallel
+    (MAX_PARALLEL_CHUNKS workers, default 6). One class failing does
+    not discard the other classes' repairs; unrepaired classes are
+    reported and validation will judge the combined result.
     """
-    from concurrent.futures import ThreadPoolExecutor
+    from concurrent.futures import ThreadPoolExecutor, as_completed
 
     index_text = format_compact_index(behavior_context)
     header = behavior_context.get("header_code", "")
@@ -408,12 +420,31 @@ def _repair_large_file(source_code, behavior_context, generated_tests,
         response = call_llm(prompt, get_repair_model())
         return class_name, parse_repair_response(response)
 
-    with ThreadPoolExecutor(max_workers=3) as executor:
-        results = list(executor.map(repair_one, mentioned))
+    results = []
+    repair_failures = []
+    with ThreadPoolExecutor(max_workers=_max_parallel_workers()) as executor:
+        futures = {executor.submit(repair_one, name): name
+                   for name in mentioned}
+        for future in as_completed(futures):
+            class_name = futures[future]
+            try:
+                results.append(future.result())
+            except Exception as error:  # keep other classes' repairs
+                repair_failures.append(class_name)
+                print(f"  [Model 2] [Warning] Repair of class {class_name} "
+                      f"failed and will remain unrepaired: {error}")
+    if repair_failures and not results:
+        raise ValueError(
+            f"All class repairs failed. First failure: {repair_failures[0]}")
+    # Deterministic order (context order) for splicing.
+    order = {name: index for index, name in enumerate(mentioned)}
+    results.sort(key=lambda item: order.get(item[0], 0))
 
     current_code = source_code
     causes = []
     explanations = []
+    for failed_name in repair_failures:
+        causes.append(f"{failed_name}: repair call failed (left unrepaired)")
     for class_name, parsed in results:
         causes.append(f"{class_name}: {parsed['root_cause']}")
         explanations.append(f"{class_name}: {parsed['repair_explanation']}")

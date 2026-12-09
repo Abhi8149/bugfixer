@@ -15,11 +15,14 @@ The test cases genuinely come from the LLM. Nothing is hardcoded here.
 """
 
 import ast
+import hashlib
+import json
+import os
 import re
 import shutil
 import subprocess
 import tempfile
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from behavior_reader import (
@@ -28,6 +31,18 @@ from behavior_reader import (
     get_code_chunk,
 )
 from llm_client import call_llm, get_test_model
+
+
+def _gen_llm(prompt: str) -> str:
+    """
+    Model 1 call with a low reasoning cap (512) for speed.
+    Falls back to the plain two-argument call if call_llm has been
+    replaced by a simple test double that accepts only (prompt, model).
+    """
+    try:
+        return call_llm(prompt, get_test_model(), reasoning_max_tokens=512)
+    except TypeError:
+        return call_llm(prompt, get_test_model())
 
 ALWAYS_ALLOWED_IMPORTS = {"pytest"}
 
@@ -107,6 +122,10 @@ Use:
 - Small shared helper/factory functions for repeated object setup;
   do not repeat the same setup code in every test. Keep the test
   code concise without dropping any planned scenario.
+- Generate AT MOST 6 tests per method: prefer the normal case, the
+  documented numeric example, one boundary, one invalid input and
+  one state-after-operation case. Fewer, stronger tests beat many
+  repetitive ones.
 
 Each expected result must be derived independently from the documented behaviour, not copied from the existing implementation's output.
 
@@ -421,7 +440,7 @@ Return EXACTLY one line per test, in this format:
 {names_block}
 """
     try:
-        response = call_llm(prompt, get_test_model())
+        response = _gen_llm(prompt)
     except (RuntimeError, ValueError):
         # Reviewer unavailable: trust the manual tests (they are the
         # user's stated truth) rather than blocking the whole run.
@@ -611,6 +630,18 @@ MAX_PLAN_ROWS = 90
 # the review because it is cheap and useful there.
 LARGE_FILE_LINE_THRESHOLD = 300
 LARGE_FILE_CHAR_THRESHOLD = 20000
+
+# Balanced generation chunks aim for roughly this many source lines
+# per AI call, so prompt size is bounded by chunk size, not file size.
+CHUNK_TARGET_LINES = 300
+
+
+def _max_parallel_workers() -> int:
+    """Parallel chunk workers (env MAX_PARALLEL_CHUNKS, default 6)."""
+    try:
+        return max(1, min(12, int(os.getenv("MAX_PARALLEL_CHUNKS", "6"))))
+    except ValueError:
+        return 6
 
 PLAN_INSTRUCTIONS = """You are an experienced Python software testing engineer.
 
@@ -852,7 +883,7 @@ No code. No summary.
 {format_plan_rows(rows)}
 """
     try:
-        response = call_llm(prompt, get_test_model())
+        response = _gen_llm(prompt)
     except (RuntimeError, ValueError) as error:
         print(f"  [Warning] Coverage top-up failed: {error}")
         return rows
@@ -911,7 +942,8 @@ def build_code_chunk_prompt(behavior_context: dict, group_name: str,
     module_name = behavior_context.get("module_name", "target_module")
     header_code = behavior_context.get("header_code", "")
     chunk_code = get_code_chunk(behavior_context, group_name)
-    index_text = format_compact_index(behavior_context)
+    index_text = format_dependency_index(
+        behavior_context, chunk_code, group_name)
 
     source_parts = []
     if header_code.strip():
@@ -960,7 +992,7 @@ def _generate_code_chunk(behavior_context: dict, group_name: str, rows,
     module_name = behavior_context.get("module_name", "target_module")
     prompt = build_code_chunk_prompt(behavior_context, group_name, rows)
     try:
-        response = call_llm(prompt, get_test_model())
+        response = _gen_llm(prompt)
         code = _extract_code(_extract_section(response, "TEST_CODE"))
         is_valid, error = validate_test_code(code, module_name)
         if not is_valid:
@@ -1021,12 +1053,118 @@ def _combine_test_chunks(chunk_codes, module_name: str) -> str:
     return "\n".join(imports) + "\n\n\n" + "\n\n\n".join(bodies) + "\n"
 
 
+def build_balanced_chunks(behavior_context: dict) -> list:
+    """
+    Build generation chunks of roughly CHUNK_TARGET_LINES lines.
+
+    - A class/function at or under the target stays as one chunk.
+    - A larger class is split proactively into method groups; every
+      group keeps the class header (declaration + __init__ area) so
+      the model can construct objects correctly.
+    Returns dicts: {name, code, target_name, methods}.
+    """
+    balanced = []
+    classes_by_name = {cls["name"]: cls
+                       for cls in behavior_context.get("classes", [])}
+
+    for chunk in behavior_context.get("code_chunks", []):
+        code = chunk.get("code", "")
+        lines = code.splitlines()
+        target_name = chunk.get("name", "")
+        if len(lines) <= CHUNK_TARGET_LINES or chunk.get("kind") != "class":
+            balanced.append({"name": target_name, "code": code,
+                             "target_name": target_name, "methods": []})
+            continue
+
+        cls = classes_by_name.get(target_name, {})
+        methods = [m for m in cls.get("methods", []) if m.get("code")]
+        if not methods:
+            balanced.append({"name": target_name, "code": code,
+                             "target_name": target_name, "methods": []})
+            continue
+
+        # Class header = segment text before the first method's code.
+        first_method_code = methods[0]["code"]
+        header = code.split(first_method_code)[0].rstrip()
+        # __init__ is needed to construct objects in every group.
+        init_methods = [m for m in methods if m["name"] == "__init__"]
+        body_methods = [m for m in methods if m["name"] != "__init__"]
+
+        groups = []
+        current, current_lines = [], len(header.splitlines())
+        for method in body_methods:
+            method_lines = len(method["code"].splitlines())
+            if current and current_lines + method_lines > CHUNK_TARGET_LINES:
+                groups.append(current)
+                current, current_lines = [], len(header.splitlines())
+            current.append(method)
+            current_lines += method_lines
+        if current or not groups:
+            groups.append(current)
+
+        for index, group in enumerate(groups, start=1):
+            group_methods = init_methods + group
+            group_code = header + "\n\n" + "\n\n".join(
+                "    " + m["code"].replace("\n", "\n    ").rstrip()
+                if not m["code"].startswith((" ", "\t")) else m["code"]
+                for m in group_methods)
+            balanced.append({
+                "name": f"{target_name}#{index}",
+                "code": group_code,
+                "target_name": target_name,
+                "methods": [m["name"] for m in group if m["name"] != "__init__"],
+            })
+    return balanced
+
+
+def format_dependency_index(behavior_context: dict, chunk_code: str,
+                            target_name: str) -> str:
+    """
+    Compact index containing ONLY the target and the classes/functions
+    the chunk actually references (plus the user specification, which
+    is always kept as the highest-priority evidence). This keeps
+    prompt size independent of total file size.
+    """
+    lines = [f"MODULE: {behavior_context.get('module_name')}"]
+    if behavior_context.get("specification_available"):
+        lines.append("--- USER SPECIFICATION (highest priority) ---")
+        lines.append(behavior_context.get("specification_text", ""))
+
+    def referenced(name):
+        return bool(name) and (name == target_name or name in chunk_code)
+
+    for cls in behavior_context.get("classes", []):
+        if not referenced(cls["name"]):
+            continue
+        lines.append(f"Class {cls['name']}:")
+        for method in cls.get("methods", []):
+            lines.append(f"  - {method['signature']}")
+    for func in behavior_context.get("functions", []):
+        if referenced(func["name"]):
+            lines.append(f"Function {func['signature']}")
+    return "\n".join(lines)
+
+
+def _resolve_scope_targets(scope_targets, behavior_context: dict):
+    """Normalize scope selection (None / 'A,B' / [A, B]) to a name set."""
+    if scope_targets is None:
+        scope_targets = os.getenv("TARGET_SCOPE", "")
+    if isinstance(scope_targets, str):
+        names = {part.strip() for part in scope_targets.split(",") if part.strip()}
+    else:
+        names = {str(part).strip() for part in scope_targets if str(part).strip()}
+    return names
+
+
 def _build_detailed_chunk_prompt(behavior_context, group_name, chunk_code,
                                  scope_note=""):
     """Legacy-quality prompt, scoped to ONE class/function chunk."""
     module_name = behavior_context.get("module_name", "target_module")
     header_code = behavior_context.get("header_code", "")
-    index_text = format_compact_index(behavior_context)
+    # Dependency-only index: signatures of the target and the classes
+    # this chunk actually references - never the whole file's index.
+    index_text = format_dependency_index(
+        behavior_context, chunk_code, group_name)
 
     # Include full source of other classes this chunk mentions by name
     # (tests often need to construct them), signatures cover the rest.
@@ -1048,10 +1186,65 @@ def _build_detailed_chunk_prompt(behavior_context, group_name, chunk_code,
         MODEL1_INSTRUCTIONS
         + f"\n\n=== SCOPE ===\nGenerate tests ONLY for: {group_name}. "
           f"Other classes appear only as dependencies/fixtures. {scope_note}\n"
+          f"Generate at most 6 tests per method (normal, documented "
+          f"example, boundary, invalid, state-after-operation).\n"
           f"In TEST_CODE import names from the module '{module_name}'.\n"
         + "\n\n=== MODULE INDEX ===\n" + index_text
         + "\n\n=== RELEVANT SOURCE ===\n" + "\n\n".join(source_parts)
     )
+
+
+CACHE_VERSION = "v1"
+CACHE_DIR = Path(__file__).parent / "test_cache"
+
+
+def _chunk_cache_key(behavior_context, group_name, chunk_code, scope_note,
+                     method_subset, skip_review) -> str:
+    """Hash of everything that can change a chunk's generated tests."""
+    payload = {
+        "version": CACHE_VERSION,
+        "model": get_test_model(),
+        "group": group_name,
+        "chunk_code": chunk_code,
+        "scope_note": scope_note,
+        "methods": list(method_subset or []),
+        "skip_review": skip_review,
+        "spec": behavior_context.get("specification_text", ""),
+        "index": format_dependency_index(behavior_context, chunk_code, group_name),
+        "header": behavior_context.get("header_code", ""),
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _cache_load(key: str, module_name: str):
+    """Return a cached parsed chunk dict, or None (miss/invalid/disabled)."""
+    if os.getenv("BUGFIXER_NO_CACHE") == "1":
+        return None
+    cache_file = CACHE_DIR / f"{key}.json"
+    if not cache_file.exists():
+        return None
+    try:
+        parsed = json.loads(cache_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    is_valid, _ = validate_test_code(parsed.get("test_code", ""), module_name)
+    return parsed if is_valid else None
+
+
+def _cache_save(key: str, parsed: dict):
+    if os.getenv("BUGFIXER_NO_CACHE") == "1":
+        return
+    try:
+        CACHE_DIR.mkdir(exist_ok=True)
+        data = {name: parsed.get(name, "") for name in
+                ("behaviour_summary", "test_plan", "test_code", "review_report")}
+        data["uncertain_behaviours"] = parsed.get("uncertain_behaviours", [])
+        tmp_file = CACHE_DIR / f"{key}.{os.getpid()}.tmp"
+        tmp_file.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp_file, CACHE_DIR / f"{key}.json")
+    except OSError:
+        pass  # cache is an optimization; never fail generation for it
 
 
 def _generate_detailed_chunk(behavior_context, group_name, chunk_code,
@@ -1067,10 +1260,22 @@ def _generate_detailed_chunk(behavior_context, group_name, chunk_code,
     Returns a parsed dict (behaviour_summary/test_plan/test_code/uncertain).
     """
     module_name = behavior_context.get("module_name", "target_module")
+
+    # Chunk cache: unchanged chunk + spec + model -> reuse its tests
+    # with zero AI calls. Disable with BUGFIXER_NO_CACHE=1.
+    cache_key = _chunk_cache_key(behavior_context, group_name, chunk_code,
+                                 scope_note, method_subset, skip_review)
+    cached = _cache_load(cache_key, module_name)
+    if cached is not None:
+        print(f"  [Model 1] Cache hit for {group_name} (no AI call).")
+        if progress_callback:
+            progress_callback(f"Using cached tests for {group_name}…")
+        return [cached]
+
     prompt = _build_detailed_chunk_prompt(
         behavior_context, group_name, chunk_code, scope_note)
     try:
-        response = call_llm(prompt, get_test_model())
+        response = _gen_llm(prompt)
         parsed = parse_model1_response(response)
         if not parsed["test_code"]:
             raise ValueError("Model 1 did not return TEST_CODE for this chunk.")
@@ -1095,7 +1300,7 @@ def _generate_detailed_chunk(behavior_context, group_name, chunk_code,
             # Scoped review (same idea as the legacy review, chunk-sized).
             review_prompt = build_review_prompt(
                 behavior_context, chunk_code, parsed)
-            review_response = call_llm(review_prompt, get_test_model())
+            review_response = _gen_llm(review_prompt)
             reviewed = parse_review_response(
                 review_response, parsed["test_code"])
         final_code = reviewed["test_code"]
@@ -1111,6 +1316,7 @@ def _generate_detailed_chunk(behavior_context, group_name, chunk_code,
         for item in reviewed["uncertain_behaviours"]:
             if item not in parsed["uncertain_behaviours"]:
                 parsed["uncertain_behaviours"].append(item)
+        _cache_save(cache_key, parsed)
         return [parsed]
     except (RuntimeError, ValueError) as error:
         # Adaptive split: divide a multi-method class by methods.
@@ -1149,8 +1355,79 @@ def _generate_detailed_chunk(behavior_context, group_name, chunk_code,
         raise
 
 
+def _augment_context_with_clarifications(behavior_context: dict,
+                                         clarifications: dict) -> dict:
+    """Copy of the context with user clarifications as highest priority."""
+    augmented = dict(behavior_context)
+    additions = "\n".join(
+        f"- {name}: {text.strip()}"
+        for name, text in clarifications.items() if text and text.strip())
+    existing = augmented.get("specification_text", "")
+    augmented["specification_text"] = (
+        (existing + "\n\n" if existing else "")
+        + "--- USER CLARIFICATIONS (highest priority for the named blocks) ---\n"
+        + additions)
+    augmented["specification_available"] = True
+    return augmented
+
+
+def _block_line_ranges(behavior_context: dict, target_name: str) -> list:
+    """Method line ranges for one class/function (for UI highlighting)."""
+    ranges = []
+    for cls in behavior_context.get("classes", []):
+        if cls["name"] != target_name:
+            continue
+        for method in cls.get("methods", []):
+            ranges.append({
+                "name": f"{target_name}.{method['name']}",
+                "start": method.get("start_line") or 0,
+                "end": method.get("end_line") or 0,
+            })
+    for func in behavior_context.get("functions", []):
+        if func["name"] == target_name:
+            ranges.append({
+                "name": target_name,
+                "start": func.get("start_line") or 0,
+                "end": func.get("end_line") or 0,
+            })
+    return ranges
+
+
+def _unclear_blocks(behavior_context: dict, balanced_chunks,
+                    results_by_chunk: dict) -> list:
+    """
+    Blocks (by target class/function) whose generation reported
+    uncertain behaviours. These are candidates for asking the user.
+    """
+    blocks = []
+    seen = set()
+    for chunk in balanced_chunks:
+        target = chunk["target_name"]
+        if target in seen:
+            continue
+        group = results_by_chunk.get(chunk["name"]) or []
+        uncertain = []
+        for parsed in group:
+            for item in parsed.get("uncertain_behaviours", []):
+                if item not in uncertain:
+                    uncertain.append(item)
+        if not uncertain:
+            continue
+        seen.add(target)
+        blocks.append({
+            "name": target,
+            "code": next(
+                (c["code"] for c in behavior_context.get("code_chunks", [])
+                 if c["name"] == target), chunk["code"]),
+            "uncertain": uncertain,
+            "ranges": _block_line_ranges(behavior_context, target),
+        })
+    return blocks
+
+
 def generate_test_cases(behavior_context: dict, source_code: str, output_path,
-                        progress_callback=None) -> dict:
+                        progress_callback=None, scope_targets=None,
+                        clarification_callback=None) -> dict:
     """
     Model 1 entry point.
 
@@ -1170,6 +1447,27 @@ def generate_test_cases(behavior_context: dict, source_code: str, output_path,
         or len(source_code.splitlines()) > LARGE_FILE_LINE_THRESHOLD
         or len(chunks) > 3
     )
+
+    # Balanced generation chunks (~300 lines each) + optional scope
+    # selection (TARGET_SCOPE env var or scope_targets argument):
+    # only the named classes/functions (their dependencies arrive as
+    # prompt context) are generated for.
+    balanced_chunks = build_balanced_chunks(behavior_context)
+    scope_names = _resolve_scope_targets(scope_targets, behavior_context)
+    if scope_names:
+        available = {chunk["target_name"] for chunk in balanced_chunks}
+        scoped = [chunk for chunk in balanced_chunks
+                  if chunk["target_name"] in scope_names]
+        if not scoped:
+            raise ValueError(
+                "TARGET_SCOPE did not match any class/function. "
+                f"Available: {', '.join(sorted(available))}")
+        balanced_chunks = scoped
+        is_large = True
+        print(f"  [Model 1] Scope selection: generating only for "
+              f"{', '.join(sorted(scope_names))} "
+              f"({len(balanced_chunks)} chunk(s); dependencies included "
+              "as context).")
     # JavaScript support intentionally uses the simple single-flow
     # (legacy) path at any size for now; the chunked plan-first flow
     # is Python/Pytest-specific.
@@ -1178,7 +1476,8 @@ def generate_test_cases(behavior_context: dict, source_code: str, output_path,
     if not is_large:
         return _generate_test_cases_legacy(
             behavior_context, source_code, output_path,
-            progress_callback=progress_callback)
+            progress_callback=progress_callback,
+            clarification_callback=clarification_callback)
 
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1188,19 +1487,102 @@ def generate_test_cases(behavior_context: dict, source_code: str, output_path,
     module_name = behavior_context.get("module_name", "target_module")
 
     print(f"  [Model 1] Large file: generating tests in "
-          f"{len(chunks)} class/function chunk(s)...")
+          f"{len(balanced_chunks)} balanced chunk(s)...")
 
     def _run_chunk(chunk):
         if progress_callback:
             progress_callback(f"Model 1 is writing tests for {chunk['name']}…")
         print(f"  [Model 1] Chunk: {chunk['name']}...")
+        # Method-group chunks carry an explicit method scope.
+        scope_note = ""
+        method_subset = None
+        if chunk.get("methods"):
+            method_subset = chunk["methods"]
+            scope_note = ("Test ONLY these methods of "
+                          f"{chunk['target_name']}: "
+                          f"{', '.join(method_subset)}. Constructing "
+                          "objects and calling other methods as setup "
+                          "is allowed.")
         # Large file: skip the per-chunk self-review call (see above).
         return _generate_detailed_chunk(
-            behavior_context, chunk["name"], chunk["code"], progress_callback,
+            behavior_context, chunk["target_name"], chunk["code"],
+            progress_callback, scope_note, method_subset,
             skip_review=True)
 
-    with ThreadPoolExecutor(max_workers=3) as executor:
-        chunk_result_groups = list(executor.map(_run_chunk, chunks))
+    # Failure isolation: one failed chunk is reported and skipped;
+    # it must not kill the whole generation run.
+    results_by_chunk = {}
+    failed_chunks = []
+    with ThreadPoolExecutor(max_workers=_max_parallel_workers()) as executor:
+        futures = {executor.submit(_run_chunk, chunk): chunk
+                   for chunk in balanced_chunks}
+        for future in as_completed(futures):
+            chunk = futures[future]
+            try:
+                results_by_chunk[chunk["name"]] = future.result()
+            except Exception as error:  # one chunk must not kill the run
+                failed_chunks.append(chunk["name"])
+                print(f"  [Model 1] [Warning] Chunk {chunk['name']} failed "
+                      f"and will be reported as untested: {error}")
+    if failed_chunks and not results_by_chunk:
+        raise ValueError(
+            "All test-generation chunks failed. First failure chunk: "
+            f"{failed_chunks[0]}")
+    if failed_chunks:
+        print(f"  [Model 1] Continuing without {len(failed_chunks)} "
+              f"failed chunk(s): {', '.join(failed_chunks)}")
+
+    # Clarification loop: blocks whose behaviour Model 1 reported as
+    # uncertain are offered to the caller (web UI) for user input.
+    # Only clarified blocks are regenerated; every other chunk keeps
+    # its already-generated (or cached) result.
+    clarified_blocks = []
+    if clarification_callback:
+        unclear = _unclear_blocks(
+            behavior_context, balanced_chunks, results_by_chunk)
+        if unclear:
+            print(f"  [Model 1] Unclear block(s) need user input: "
+                  f"{', '.join(block['name'] for block in unclear)}")
+            try:
+                clarifications = clarification_callback(unclear) or {}
+            except Exception as error:
+                print(f"  [Model 1] Clarification skipped: {error}")
+                clarifications = {}
+            clarified = {name: text for name, text in clarifications.items()
+                         if text and text.strip()}
+            if clarified:
+                augmented = _augment_context_with_clarifications(
+                    behavior_context, clarified)
+                for chunk in balanced_chunks:
+                    if chunk["target_name"] not in clarified:
+                        continue
+                    scope_note = ""
+                    method_subset = None
+                    if chunk.get("methods"):
+                        method_subset = chunk["methods"]
+                        scope_note = ("Test ONLY these methods of "
+                                      f"{chunk['target_name']}: "
+                                      f"{', '.join(method_subset)}. "
+                                      "Constructing objects and calling "
+                                      "other methods as setup is allowed.")
+                    try:
+                        results_by_chunk[chunk["name"]] = \
+                            _generate_detailed_chunk(
+                                augmented, chunk["target_name"],
+                                chunk["code"], progress_callback,
+                                scope_note, method_subset, skip_review=True)
+                        if chunk["target_name"] not in clarified_blocks:
+                            clarified_blocks.append(chunk["target_name"])
+                        print(f"  [Model 1] Regenerated clarified block: "
+                              f"{chunk['target_name']}")
+                    except Exception as error:
+                        print(f"  [Model 1] [Warning] Regeneration of "
+                              f"{chunk['target_name']} failed, keeping "
+                              f"original tests: {error}")
+
+    chunk_result_groups = [results_by_chunk[chunk["name"]]
+                           for chunk in balanced_chunks
+                           if chunk["name"] in results_by_chunk]
 
     chunk_codes = []
     seen_names = set()
@@ -1237,8 +1619,11 @@ def generate_test_cases(behavior_context: dict, source_code: str, output_path,
         + "\n\n## Review Reports\n\n" + "\n\n".join(reviews)
         + "\n\n## Uncertain Behaviours\n\n"
         + ("\n".join(f"- {u}" for u in uncertain) if uncertain else "- None reported")
-        + f"\n\n## Generation\n\nDetailed generation in {len(chunks)} "
-          "class/function chunk(s), combined and validated.\n"
+        + f"\n\n## Generation\n\nDetailed generation in {len(balanced_chunks)} "
+          "balanced chunk(s), combined and validated.\n"
+        + ("\n\n## Failed Chunks (untested areas)\n\n"
+           + "\n".join(f"- {name}" for name in failed_chunks)
+           if failed_chunks else "")
     )
     plan_path.write_text(plan_text, encoding="utf-8")
 
@@ -1249,6 +1634,8 @@ def generate_test_cases(behavior_context: dict, source_code: str, output_path,
         "uncertain_behaviours": uncertain,
         "review_report": "\n\n".join(reviews),
         "test_count": count_tests(final_code),
+        "failed_chunks": failed_chunks,
+        "clarified_blocks": clarified_blocks,
         "output_path": str(output_path),
         "plan_path": str(plan_path),
     }
@@ -1256,7 +1643,9 @@ def generate_test_cases(behavior_context: dict, source_code: str, output_path,
 
 def _generate_test_cases_legacy(behavior_context: dict, source_code: str,
                                 output_path, progress_callback=None,
-                                _first_response=None) -> dict:
+                                _first_response=None,
+                                clarification_callback=None,
+                                _clarification_used=False) -> dict:
     """
     Main entry point for Model 1.
 
@@ -1288,7 +1677,7 @@ def _generate_test_cases_legacy(behavior_context: dict, source_code: str,
     if progress_callback:
         progress_callback("Model 1 is generating test cases…")
     response = (_first_response if _first_response is not None
-                else call_llm(prompt, model_name))
+                else _gen_llm(prompt))
     parsed = parse_model1_response(response)
 
     if not parsed["test_code"]:
@@ -1299,7 +1688,7 @@ def _generate_test_cases_legacy(behavior_context: dict, source_code: str,
     if progress_callback:
         progress_callback("Model 1 is reviewing the generated tests…")
     review_prompt = build_review_prompt(behavior_context, source_code, parsed)
-    review_response = call_llm(review_prompt, model_name)
+    review_response = _gen_llm(review_prompt)
     reviewed = parse_review_response(review_response, parsed["test_code"])
 
     final_code = reviewed["test_code"]
@@ -1308,6 +1697,42 @@ def _generate_test_cases_legacy(behavior_context: dict, source_code: str,
     for item in parsed["uncertain_behaviours"] + reviewed["uncertain_behaviours"]:
         if item not in merged_uncertain:
             merged_uncertain.append(item)
+
+    # Clarification (small files): if Model 1 reported uncertain
+    # behaviour and a caller can ask the user, regenerate ONCE with
+    # the user's clarification as highest-priority specification.
+    if clarification_callback and merged_uncertain and not _clarification_used:
+        targets = []
+        for cls in behavior_context.get("classes", []):
+            if any(cls["name"] in item for item in merged_uncertain):
+                targets.append(cls["name"])
+        for func in behavior_context.get("functions", []):
+            if any(func["name"] in item for item in merged_uncertain):
+                targets.append(func["name"])
+        if not targets:
+            targets = ([cls["name"] for cls in behavior_context.get("classes", [])]
+                       + [f["name"] for f in behavior_context.get("functions", [])])
+        blocks = [{
+            "name": name,
+            "code": get_code_chunk(behavior_context, name),
+            "uncertain": list(merged_uncertain),
+            "ranges": _block_line_ranges(behavior_context, name),
+        } for name in targets]
+        if blocks:
+            try:
+                clarifications = clarification_callback(blocks) or {}
+            except Exception:
+                clarifications = {}
+            clarified = {k: v for k, v in clarifications.items()
+                         if v and v.strip()}
+            if clarified:
+                augmented = _augment_context_with_clarifications(
+                    behavior_context, clarified)
+                result = _generate_test_cases_legacy(
+                    augmented, source_code, output_path, progress_callback,
+                    clarification_callback=None, _clarification_used=True)
+                result["clarified_blocks"] = sorted(clarified)
+                return result
 
     # --- Step 3: validate -------------------------------------------------
     is_valid, error = _validate_generated(final_code, module_name, language)
@@ -1345,10 +1770,87 @@ def _generate_test_cases_legacy(behavior_context: dict, source_code: str,
         "uncertain_behaviours": merged_uncertain,
         "review_report": reviewed["review_report"],
         "test_count": count_tests(final_code, language),
+        "clarified_blocks": [],
         "output_path": str(output_path),
         "plan_path": str(plan_path),
     }
     return result
+
+
+def generate_topup_tests(behavior_context: dict, source_code: str,
+                         uncovered_methods, existing_test_code: str,
+                         progress_callback=None) -> str:
+    """
+    CoverUp-style top-up: write tests ONLY for uncovered methods.
+
+    One small prompt per method (run in parallel), each receiving the
+    method's class slice + dependency index + existing test names.
+    Returns combined validated top-up test code ('' if none/inapplicable).
+    Python only for now; JavaScript returns ''.
+    """
+    if behavior_context.get("language") == "javascript":
+        return ""
+    if not uncovered_methods:
+        return ""
+
+    module_name = behavior_context.get("module_name", "target_module")
+    index_text = format_dependency_index(
+        behavior_context, source_code, uncovered_methods[0].split(".")[0])
+    existing_names = set(re.findall(r"def (test_\w+)", existing_test_code))
+    targets = list(uncovered_methods)[:8]  # budget: max 8 methods per round
+
+    def _one_target(full_name):
+        class_name = full_name.split(".")[0] if "." in full_name else ""
+        slice_code = get_code_chunk(behavior_context, class_name) or source_code
+        prompt = f"""Write Pytest tests ONLY for the uncovered target: {full_name}
+
+Rules:
+- Import only pytest and names from the module '{module_name}'.
+- Write 2-4 focused tests: normal/documented example, boundary or
+  invalid input, and state-after-operation where relevant.
+- Derive expected results ONLY from the docstrings/specification.
+- Do NOT reuse these existing test names: {', '.join(sorted(existing_names)) or '(none)'}.
+- Use pytest.approx for floats and pytest.raises for exceptions.
+
+Return EXACTLY:
+
+TEST_CODE:
+```python
+<code>
+```
+
+=== MODULE INDEX ===
+{format_dependency_index(behavior_context, slice_code, class_name)}
+
+=== SOURCE OF {class_name or 'module'} ===
+{slice_code}
+"""
+        if progress_callback:
+            progress_callback(f"Writing top-up tests for {full_name}…")
+        response = _gen_llm(prompt)
+        code = _extract_code(_extract_section(response, "TEST_CODE"))
+        if not code:
+            code = _extract_code(response)
+        is_valid, error = validate_test_code(code, module_name)
+        if not is_valid:
+            print(f"  [Model 1] Top-up for {full_name} rejected: {error}")
+            return ""
+        return code
+
+    codes = []
+    with ThreadPoolExecutor(max_workers=_max_parallel_workers()) as executor:
+        futures = {executor.submit(_one_target, name): name for name in targets}
+        for future in as_completed(futures):
+            try:
+                code = future.result()
+            except Exception as error:
+                print(f"  [Model 1] Top-up failed and was skipped: {error}")
+                continue
+            if code.strip():
+                codes.append(code)
+    if not codes:
+        return ""
+    return _combine_test_chunks(codes, module_name)
 
 
 def generate_improved_tests(behavior_context: dict, source_code: str,
@@ -1417,7 +1919,7 @@ IMPORTANT: In TEST_CODE, import from the module named '{module_name}'.
 """
     )
     print(f"  [Model 1] Calling {model_name} for one improved test attempt...")
-    response = call_llm(prompt, model_name)
+    response = _gen_llm(prompt)
     parsed = parse_model1_response(response)
 
     if not parsed["test_code"]:

@@ -183,6 +183,9 @@ def main():
         "ai_extra_tests_before": {"passed": 0, "failed": 0},
         "oracle_conflicts": [],
         "repair_trigger": "none",
+        "line_coverage_percent": None,
+        "coverage_rounds": 0,
+        "uncovered_methods": [],
         "uncertain_behaviours": [],
     }
 
@@ -374,12 +377,17 @@ def run_workflow(target_file: Path, report_data: dict):
             before_env, target_file.name, original_code,
             test_file_name, generated_tests,
         )
-        result_before = test_runner.run_tests(before_env, before_test_file)
+        coverage_target = (target_file.name
+                           if context.get("language") != "javascript" else None)
+        result_before = test_runner.run_tests(
+            before_env, before_test_file, coverage_target=coverage_target)
         print(result_before["output"])
         if result_before["error"]:
             print(result_before["error"])
         print(f"  Passed: {result_before['passed_count']}  "
               f"Failed: {result_before['failed_count']}")
+        if result_before.get("coverage"):
+            print(f"  Line coverage: {result_before['coverage']['percent']}%")
 
         # If everything passed, the bug may be missed by the tests.
         # Give Model 1 exactly one improved attempt.
@@ -407,7 +415,8 @@ def run_workflow(target_file: Path, report_data: dict):
                     test_file_name, generated_tests,
                 )
                 result_before = test_runner.run_tests(
-                    before_env, before_test_file
+                    before_env, before_test_file,
+                    coverage_target=coverage_target
                 )
                 print(result_before["output"])
                 if result_before["error"]:
@@ -417,6 +426,72 @@ def run_workflow(target_file: Path, report_data: dict):
             except (ValueError, RuntimeError) as error:
                 print(f"  [Warning] Improved test attempt failed: {error}")
                 print("  Keeping the original generated tests.")
+
+        # --------------------------------------------------------------
+        # CoverUp-style top-up (ONE round, AI mode only): if line
+        # coverage is below 85%, ask Model 1 for tests ONLY for the
+        # uncovered methods. Keep them only if coverage rises. The
+        # suite hash is (re)taken after this, before any repair.
+        # --------------------------------------------------------------
+        if not manual_mode and context.get("language") != "javascript":
+            coverage0 = result_before.get("coverage")
+            percent0 = coverage0["percent"] if coverage0 else None
+            uncovered = test_runner.get_uncovered_methods(
+                context, coverage0, generated_tests)
+            report_data["uncovered_methods"] = uncovered
+            if percent0 is not None:
+                report_data["line_coverage_percent"] = percent0
+            if uncovered and (percent0 is None or percent0 < 85):
+                print_heading("Step 4b: Coverage top-up for uncovered "
+                              "methods (1 round)")
+                print(f"  Coverage before top-up: {percent0}%  "
+                      f"Uncovered: {', '.join(uncovered[:8])}")
+                try:
+                    topup_code = test_generator.generate_topup_tests(
+                        context, source_code, uncovered, generated_tests)
+                    if topup_code.strip():
+                        previous = (generated_tests, hash_before, result_before)
+                        combined = generated_tests.rstrip() + "\n\n" + topup_code
+                        ok_combined, combine_error = \
+                            test_generator._validate_generated(
+                                combined, module_name,
+                                context.get("language", "python"))
+                        if not ok_combined:
+                            raise ValueError(combine_error)
+                        test_file.write_text(combined, encoding="utf-8")
+                        generated_tests = combined
+                        report_data["test_cases_generated"] = \
+                            test_generator.count_tests(
+                                combined, context.get("language", "python"))
+                        topup_env = temp_root / "before_repair_topup"
+                        topup_test_file = _prepare_temp_environment(
+                            topup_env, target_file.name, original_code,
+                            test_file_name, generated_tests)
+                        new_result = test_runner.run_tests(
+                            topup_env, topup_test_file,
+                            coverage_target=coverage_target)
+                        coverage1 = new_result.get("coverage")
+                        percent1 = coverage1["percent"] if coverage1 else None
+                        if (percent1 is None or percent0 is None
+                                or percent1 > percent0):
+                            result_before = new_result
+                            hash_before = test_runner.compute_file_hash(test_file)
+                            report_data["coverage_rounds"] = 1
+                            report_data["line_coverage_percent"] = percent1
+                            report_data["uncovered_methods"] = \
+                                test_runner.get_uncovered_methods(
+                                    context, coverage1, generated_tests)
+                            print(f"  Top-up kept. Coverage: {percent0}% "
+                                  f"-> {percent1}%  Passed: "
+                                  f"{new_result['passed_count']}  Failed: "
+                                  f"{new_result['failed_count']}")
+                        else:
+                            generated_tests, hash_before, result_before = previous
+                            test_file.write_text(generated_tests, encoding="utf-8")
+                            print(f"  Top-up did not improve coverage "
+                                  f"({percent0}% -> {percent1}%); discarded.")
+                except (ValueError, RuntimeError) as error:
+                    print(f"  [Warning] Coverage top-up failed: {error}")
 
         # Keep inspectable copies in reports/ (never executed from there).
         _save_run_artifacts(test_file, Path(gen_result["plan_path"]))

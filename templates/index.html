@@ -93,6 +93,11 @@
   .lc{padding-left:10px;padding-right:14px}
   .line-bad{background:var(--red-bg);box-shadow:inset 4px 0 0 var(--red)}
   .line-good{background:var(--green-bg);box-shadow:inset 4px 0 0 var(--green)}
+  .yellow-block{border:2px solid #facc15;background:#fef9c3;border-radius:12px;padding:12px;margin:12px 0}
+  .yellow-block h4{margin:0 0 6px;color:#713f12}
+  .yellow-block pre{background:#fffbeb;border:1px solid #fde047;border-radius:8px;padding:10px;overflow:auto;font-size:12px;max-height:220px}
+  .yellow-block textarea{background:#fffef0;border:1px solid #facc15;min-height:70px;width:100%}
+  .yellow-block ul{margin:6px 0;color:#713f12;font-size:13px}
   footer{color:var(--muted);font-size:12.5px;text-align:center;padding:8px}
 </style>
 </head>
@@ -161,6 +166,16 @@
     </div>
   </div>
 
+  <div class="card" id="clarifyCard" style="display:none;border:2px solid #facc15;background:#fefce8;">
+    <h2 style="color:#713f12;">⚠ Some code blocks are unclear — your help is needed</h2>
+    <p class="sub">The model could not confidently understand the yellow block(s) below from names, comments or docstrings, so it did <b>not</b> guess tests for them. Describe the expected behaviour for each block (or skip a block to keep the model's original tests for it). Only the blocks you answer will be regenerated — everything else is already done and will be reused.</p>
+    <div id="clarifyList"></div>
+    <div class="actions">
+      <button type="button" class="btn-primary" id="clarifySubmit">Submit &amp; Continue</button>
+      <button type="button" class="btn-ghost" id="clarifySkip">Skip All &amp; Continue</button>
+    </div>
+  </div>
+
   <div id="errorBox"></div>
 
   {% if error %}
@@ -183,6 +198,7 @@
       <div class="kpi"><div class="num">{{ result.repair_attempts }}</div><div class="lbl">Repair Attempts</div></div>
       {% if result.manual_tests_available %}<div class="kpi"><div class="num">{{ result.ai_extra_tests_before.passed }} ✓ / {{ result.ai_extra_tests_before.failed }} ✗</div><div class="lbl">AI Extra Tests (info only)</div></div>{% endif %}
       {% if result.oracle_conflicts %}<div class="kpi"><div class="num">{{ result.oracle_conflicts|length }}</div><div class="lbl">Oracle Conflicts Flagged</div></div>{% endif %}
+      {% if result.clarified_blocks %}<div class="kpi"><div class="num">{{ result.clarified_blocks|length }}</div><div class="lbl">Blocks Clarified By You: {{ result.clarified_blocks|join(', ') }}</div></div>{% endif %}
     </div>
 
     {% if result.root_cause %}
@@ -295,13 +311,77 @@
     card.appendChild(banner); errorBox.appendChild(card);
     card.scrollIntoView({behavior:'smooth'});
   }
+  let clarifyRenderedFor = '';
+  let currentJobId = '';
+  function showClarify(jobId, pending){
+    if (clarifyRenderedFor === jobId) return;
+    clarifyRenderedFor = jobId;
+    currentJobId = jobId;
+    const card = document.getElementById('clarifyCard');
+    const list = document.getElementById('clarifyList');
+    list.innerHTML = '';
+    (pending || []).forEach(block => {
+      const wrap = document.createElement('div'); wrap.className = 'yellow-block';
+      const title = document.createElement('h4');
+      title.textContent = 'Unclear block: ' + block.name;
+      wrap.appendChild(title);
+      if (block.ranges && block.ranges.length) {
+        const rangeNote = document.createElement('div');
+        rangeNote.className = 'hint';
+        rangeNote.textContent = 'Lines: ' + block.ranges.map(r => r.name + ' (' + r.start + '-' + r.end + ')').join(', ');
+        wrap.appendChild(rangeNote);
+      }
+      if (block.uncertain && block.uncertain.length) {
+        const ul = document.createElement('ul');
+        block.uncertain.forEach(item => {
+          const li = document.createElement('li'); li.textContent = item; ul.appendChild(li);
+        });
+        wrap.appendChild(ul);
+      }
+      const pre = document.createElement('pre'); pre.textContent = block.code || '';
+      wrap.appendChild(pre);
+      const ta = document.createElement('textarea');
+      ta.id = 'clarify-' + block.name;
+      ta.placeholder = 'Describe the expected behaviour of ' + block.name + ' (rules + one example)...';
+      wrap.appendChild(ta);
+      list.appendChild(wrap);
+    });
+    card.style.display = 'block';
+    card.scrollIntoView({behavior:'smooth', block:'center'});
+  }
+  function submitClarify(clarifications){
+    fetch('/clarify/' + currentJobId, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({clarifications})
+    }).then(r => r.json()).then(data => {
+      if (data.error) { showError(data.error); return; }
+      document.getElementById('clarifyCard').style.display = 'none';
+      stageText.textContent = 'Thanks — regenerating the clarified block(s)…';
+    }).catch(err => showError('Could not send clarification: ' + err.message));
+  }
+  document.getElementById('clarifySubmit').addEventListener('click', () => {
+    const clarifications = {};
+    document.querySelectorAll('#clarifyList textarea').forEach(ta => {
+      const name = ta.id.replace('clarify-', '');
+      if (ta.value.trim()) clarifications[name] = ta.value.trim();
+    });
+    submitClarify(clarifications);
+  });
+  document.getElementById('clarifySkip').addEventListener('click', () => submitClarify({}));
+
   function poll(jobId){
+    currentJobId = jobId;
     fetch('/job/' + jobId)
       .then(r => r.json().then(data => ({ok: r.ok, data})))
       .then(({ok, data}) => {
         if (!ok) { showError(data.error || 'Lost contact with the job.'); return; }
         stageText.textContent = data.stage || 'Working…';
         setStep(data.stage);
+        if (data.status === 'awaiting_clarification') {
+          showClarify(jobId, data.pending || []);
+          return;
+        }
         if (data.status === 'done') {
           clearInterval(pollTimer); clearInterval(clockTimer);
           stageText.textContent = 'Done — loading result…';

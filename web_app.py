@@ -149,7 +149,8 @@ module.exports = { DiscountCalculator };
 
 
 def process_code(source_code: str, behaviour_text: str,
-                 progress_callback=None, language: str = "python") -> dict:
+                 progress_callback=None, language: str = "python",
+                 clarification_callback=None) -> dict:
     """Run the full BugFixer pipeline on pasted code. Returns a result dict."""
     if language not in ("python", "javascript"):
         raise ValueError("Language must be 'python' or 'javascript'.")
@@ -179,6 +180,10 @@ def process_code(source_code: str, behaviour_text: str,
         "ai_extra_test_cases": 0,
         "ai_extra_tests_before": {"passed": 0, "failed": 0},
         "oracle_conflicts": [],
+        "line_coverage_percent": None,
+        "coverage_rounds": 0,
+        "uncovered_methods": [],
+        "clarified_blocks": [],
     }
 
     extension = ".js" if language == "javascript" else ".py"
@@ -223,7 +228,9 @@ def process_code(source_code: str, behaviour_text: str,
             gen_result = test_generator.generate_test_cases(
                 context, source_code, test_file,
                 progress_callback=progress_callback,
+                clarification_callback=clarification_callback,
             )
+        result["clarified_blocks"] = gen_result.get("clarified_blocks", [])
         generated_tests = test_file.read_text(encoding="utf-8")
         hash_before = test_runner.compute_file_hash(test_file)
 
@@ -237,7 +244,9 @@ def process_code(source_code: str, behaviour_text: str,
         before_test_file = pipeline._prepare_temp_environment(
             before_env, target_file.name, source_code,
             test_file.name, generated_tests)
-        result_before = test_runner.run_tests(before_env, before_test_file)
+        coverage_target = (target_file.name if language != "javascript" else None)
+        result_before = test_runner.run_tests(
+            before_env, before_test_file, coverage_target=coverage_target)
 
         if result_before["passed"] and not manual_mode:
             _progress(progress_callback,
@@ -254,9 +263,65 @@ def process_code(source_code: str, behaviour_text: str,
                 before_test_file = pipeline._prepare_temp_environment(
                     before_env, target_file.name, source_code,
                     test_file.name, generated_tests)
-                result_before = test_runner.run_tests(before_env, before_test_file)
+                result_before = test_runner.run_tests(
+                    before_env, before_test_file,
+                    coverage_target=coverage_target)
             except (ValueError, RuntimeError):
                 pass
+
+        # CoverUp-style top-up (ONE round, AI mode only): keep top-up
+        # tests only if line coverage actually rises; stop at 85%.
+        if not manual_mode and language != "javascript":
+            coverage0 = result_before.get("coverage")
+            percent0 = coverage0["percent"] if coverage0 else None
+            uncovered = test_runner.get_uncovered_methods(
+                context, coverage0, generated_tests)
+            result["uncovered_methods"] = uncovered
+            result["line_coverage_percent"] = percent0
+            if uncovered and (percent0 is None or percent0 < 85):
+                _progress(progress_callback,
+                          "Coverage top-up for uncovered methods…")
+                try:
+                    topup_code = test_generator.generate_topup_tests(
+                        context, source_code, uncovered, generated_tests,
+                        progress_callback=progress_callback)
+                    if topup_code.strip():
+                        previous = (generated_tests, hash_before, result_before)
+                        combined = generated_tests.rstrip() + "\n\n" + topup_code
+                        ok_combined, combine_error = \
+                            test_generator._validate_generated(
+                                combined, MODULE_NAME, language)
+                        if not ok_combined:
+                            raise ValueError(combine_error)
+                        test_file.write_text(combined, encoding="utf-8")
+                        generated_tests = combined
+                        result["test_cases_generated"] = \
+                            test_generator.count_tests(combined, language)
+                        result["generated_tests"] = generated_tests
+                        topup_env = temp_root / "before_repair_topup"
+                        topup_file = pipeline._prepare_temp_environment(
+                            topup_env, target_file.name, source_code,
+                            test_file.name, generated_tests)
+                        new_result = test_runner.run_tests(
+                            topup_env, topup_file,
+                            coverage_target=coverage_target)
+                        coverage1 = new_result.get("coverage")
+                        percent1 = coverage1["percent"] if coverage1 else None
+                        if (percent1 is None or percent0 is None
+                                or percent1 > percent0):
+                            result_before = new_result
+                            hash_before = test_runner.compute_file_hash(test_file)
+                            result["coverage_rounds"] = 1
+                            result["line_coverage_percent"] = percent1
+                            result["uncovered_methods"] = \
+                                test_runner.get_uncovered_methods(
+                                    context, coverage1, generated_tests)
+                        else:
+                            generated_tests, hash_before, result_before = previous
+                            test_file.write_text(generated_tests, encoding="utf-8")
+                            result["generated_tests"] = generated_tests
+                except (ValueError, RuntimeError):
+                    pass
 
         result["tests_before"] = {
             "passed": result_before["passed_count"],
@@ -421,10 +486,25 @@ def _run_job(job_id, code, behaviour, language="python"):
     def progress(stage):
         _set_job(job_id, stage=stage)
 
+    def clarification_callback(blocks):
+        # Pause this worker thread until the user answers (or skips)
+        # in the browser. The page polls /job/<id> and sees the
+        # awaiting_clarification state with the yellow blocks.
+        event = threading.Event()
+        _set_job(job_id, status="awaiting_clarification",
+                 stage="Waiting for your input on unclear block(s)…",
+                 pending=blocks, clarifications={}, event=event)
+        event.wait(timeout=900)  # 15 minutes, then continue without input
+        job = _get_job(job_id)
+        _set_job(job_id, status="running",
+                 stage="Thanks — regenerating the clarified block(s)…")
+        return (job or {}).get("clarifications") or {}
+
     try:
         _set_job(job_id, stage="Starting…")
         result = process_code(code, behaviour, progress_callback=progress,
-                              language=language)
+                              language=language,
+                              clarification_callback=clarification_callback)
         _set_job(job_id, status="done", stage="Done", result=result)
     except Exception as exc:  # keep the message friendly, no stack trace in UI
         _set_job(job_id, status="error", stage="Failed",
@@ -456,7 +536,8 @@ def start_process():
         _jobs[job_id] = {
             "status": "running", "stage": "Starting…", "error": "",
             "result": None, "code": code, "behaviour": behaviour,
-            "language": language,
+            "language": language, "pending": [], "clarifications": {},
+            "event": None,
             "started": time.time(),
         }
     thread = threading.Thread(target=_run_job,
@@ -475,8 +556,28 @@ def job_status(job_id):
         "status": job["status"],
         "stage": job["stage"],
         "error": job["error"],
+        "pending": job.get("pending") or [],
         "elapsed_seconds": round(time.time() - job["started"], 1),
     })
+
+
+@app.route("/clarify/<job_id>", methods=["POST"])
+def clarify(job_id):
+    job = _get_job(job_id)
+    if job is None:
+        return jsonify({"error": "Unknown job."}), 404
+    if job["status"] != "awaiting_clarification":
+        return jsonify({"error": "This job is not waiting for input."}), 409
+    data = request.get_json(silent=True) or {}
+    clarifications = data.get("clarifications") or {}
+    if not isinstance(clarifications, dict):
+        return jsonify({"error": "clarifications must be an object."}), 400
+    _set_job(job_id, clarifications=clarifications, status="running",
+             stage="Thanks — regenerating the clarified block(s)…")
+    event = job.get("event")
+    if event is not None:
+        event.set()
+    return jsonify({"ok": True})
 
 
 @app.route("/result/<job_id>", methods=["GET"])
